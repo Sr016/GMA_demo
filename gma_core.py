@@ -66,39 +66,50 @@ class GMACore:
     def high_pass_filter(self, channel: np.ndarray) -> np.ndarray:
         """
         高通滤波计算频域幅度（对应order.exe的第二个输入）
+        按照原代码逻辑：按幅度降序排列（高频在前）
 
         Args:
             channel: 单通道图像矩阵 [H, W]
 
         Returns:
-            频域幅度排序矩阵 [H, W]
+            频域幅度排序矩阵 [H, W]，值越大表示越高频
         """
         import math
 
-        f_transform = np.fft.fft2(channel)
+        f_transform = np.fft.fft2(channel.astype(float))
         f_shift = np.fft.fftshift(f_transform)
 
+        # 计算幅度谱
+        magnitude = np.abs(f_shift)
+
+        # 高通滤波：只保留高频成分
         rows, cols = channel.shape
         crow, ccol = rows // 2, cols // 2
 
+        # 使用较小的半径保留更多高频信息（原版用0.01）
         radius = int(np.sqrt(rows * cols * 0.01 / math.pi))
 
-        mask = np.ones((rows, cols), dtype=np.uint8)
+        mask = np.ones((rows, cols), dtype=float)
         y, x = np.ogrid[:rows, :cols]
         center_mask = (x - ccol)**2 + (y - crow)**2 <= radius**2
         mask[center_mask] = 0
 
-        filtered_f_shift = f_shift * mask
-        filtered_f = np.fft.ifftshift(filtered_f_shift)
-        filtered_image = np.fft.ifft2(filtered_f)
-        filtered_image = np.abs(filtered_image)
+        filtered_magnitude = magnitude * mask
 
-        flattened_indices_desc = np.argsort(filtered_image.flatten())[::-1]
-        frequency_matrix = np.empty_like(filtered_image, dtype=int)
-
-        for rank, idx in enumerate(flattened_indices_desc, start=1):
-            row, col = divmod(idx, filtered_image.shape[1])
+        # 按幅度值降序排序（高频/高幅度在前）
+        # 重要：原代码中 enumerate(flattened_indices_desc, start=1) 意味着值越大排名越靠前
+        flattened = filtered_magnitude.flatten()
+        sorted_indices_desc = np.argsort(-flattened)  # 降序排列
+        
+        # 创建排名矩阵：值越大表示频率越高
+        frequency_matrix = np.zeros((rows, cols), dtype=float)
+        for rank, idx in enumerate(sorted_indices_desc, start=1):
+            row = idx // cols
+            col = idx % cols
             frequency_matrix[row, col] = rank
+
+        # 归一化到 [0, 1]
+        frequency_matrix = frequency_matrix / (rows * cols)
 
         return frequency_matrix
 
@@ -107,116 +118,30 @@ class GMACore:
         """
         联合排序（替代order.exe的核心功能）
 
-        对两个矩阵进行加权组合，然后返回按重要性升序排列的索引
+        与原代码逻辑一致：
+        combined = k * gradient + (1-k) * frequency
+
+        对两个矩阵进行加权组合，然后返回按重要性降序排列的索引
 
         Args:
             gradient_importance: 梯度重要性矩阵
             frequency_importance: 频域幅度矩阵
 
         Returns:
-            联合重要性矩阵（值越小表示越容易被消融）
+            联合重要性矩阵（值越大表示越重要，应保留）
         """
-        gradient_normalized = gradient_importance / (np.max(np.abs(gradient_importance)) + 1e-8)
+        # 梯度归一化：取绝对值后按最大值归一化
+        gradient_normalized = np.abs(gradient_importance) / (np.max(np.abs(gradient_importance)) + 1e-8)
+        
+        # 频率归一化
         frequency_normalized = frequency_importance / (224 * 224)
 
-        combined = self.slope_k * np.abs(gradient_normalized) + \
+        # 原代码：combined = k * gradient + (1-k) * frequency
+        # k 越大越依赖梯度，k 越小越依赖频率
+        combined = self.slope_k * gradient_normalized + \
                    (1 - self.slope_k) * frequency_normalized
 
         return combined
-
-    def binary_search_ablation(self, adversarial_sample: np.ndarray,
-                               original_image: np.ndarray,
-                               predict_func,
-                               original_class: int,
-                               combined_ranking_matrix: np.ndarray,
-                               max_iterations: int = 50) -> Tuple[np.ndarray, Dict]:
-        """
-        二分搜索找到最小有效像素数（替代原GMA.py的二分逻辑）
-
-        Args:
-            adversarial_sample: 对抗样本 [H, W, 3]
-            original_image: 原图 [H, W, 3]
-            predict_func: 预测函数，返回预测类别
-            original_class: 原图类别
-            combined_ranking_matrix: 联合排序矩阵
-            max_iterations: 最大迭代次数
-
-        Returns:
-            消融后的对抗样本和统计数据
-        """
-        height, width, channels = adversarial_sample.shape
-        total_pixels = height * width * channels
-
-        # 展平排序矩阵获取排序索引
-        flattened_combined = combined_ranking_matrix.flatten()
-        sorted_indices = np.argsort(flattened_combined)
-
-        # 转换为3D索引
-        index_matrix = np.array([np.unravel_index(idx, combined_ranking_matrix.shape)
-                                 for idx in sorted_indices])
-
-        # 转换通道顺序 [H, W, 3] -> [3, H, W]
-        adv_channels = np.transpose(adversarial_sample.astype(np.float64), (2, 0, 1))
-        orig_channels = np.transpose(original_image.astype(np.float64), (2, 0, 1))
-
-        # 首先验证对抗样本确实能欺骗模型
-        test_adv = np.transpose(adv_channels, (1, 2, 0)).astype(np.uint8)
-        adv_pred = predict_func(test_adv)
-        print(f"  调试: 对抗样本预测={adv_pred}, 原类别={original_class}, 攻击有效={adv_pred != original_class}")
-
-        # 首先验证原图类别
-        test_orig = np.transpose(orig_channels.astype(np.uint8), (1, 2, 0))
-        orig_pred = predict_func(test_orig)
-        print(f"  调试: 原图预测={orig_pred}")
-
-        # 二分搜索：找到需要消除的最小像素数（从高重要性像素开始消除）
-        left, right = 0, total_pixels
-        result_matrix = adv_channels.copy()
-        last_valid_matrix = adv_channels.copy()
-        stats = {'iterations': 0, 'min_pixels': 0, 'ssim': 0}
-
-        while right - left > 1 and stats['iterations'] < max_iterations:
-            mid = (left + right) // 2
-            # 计算需要消除的像素数：消除低重要性的像素
-            pixels_to_remove = mid
-
-            print(f"  迭代 {stats['iterations']+1}: 消除 {pixels_to_remove} 个低重要性像素")
-
-            # 从低重要性像素开始消除（正向遍历 index_matrix）
-            test_matrix = adv_channels.copy()
-            for i in range(pixels_to_remove):
-                c, h, w = index_matrix[i]
-                test_matrix[c, h, w] = orig_channels[c, h, w]
-
-            # 调试：检查消除了多少像素
-            diff_count = np.sum(np.abs(test_matrix - adv_channels) > 0.1)
-            print(f"    -> 实际消除: {diff_count} 个像素位置")
-
-            test_image = np.transpose(test_matrix, (1, 2, 0)).astype(np.uint8)
-            predicted_class = predict_func(test_image)
-
-            stats['iterations'] += 1
-
-            # 调试：打印预测结果
-            attack_still_success = (predicted_class != original_class)
-            print(f"    -> 预测类别: {predicted_class}, 原类别: {original_class}, 攻击成功: {attack_still_success}")
-
-            if predicted_class != original_class:
-                # 攻击仍然成功，尝试消除更多像素
-                right = mid
-                last_valid_matrix = test_matrix.copy()
-            else:
-                # 攻击失败，需要保留更多像素（消除更少）
-                left = mid
-
-        stats['min_pixels'] = right
-        result_matrix = last_valid_matrix
-
-        # 调试：检查结果矩阵是否与原始对抗样本不同
-        diff_count = np.sum(np.abs(result_matrix - adv_channels) > 0.1)
-        print(f"  调试: result_matrix与adv_channels差异像素数: {diff_count}")
-
-        return np.transpose(result_matrix, (1, 2, 0)).astype(np.uint8), stats
 
     def ablation(self, adversarial_sample: np.ndarray,
                  original_image: np.ndarray,
@@ -226,51 +151,143 @@ class GMACore:
                  original_class: int,
                  object_mask: np.ndarray = None) -> Tuple[np.ndarray, Dict]:
         """
-        完整的GMA消融流程
+        完整的GMA消融流程 - 与原代码逻辑完全一致
+
+        核心逻辑：
+        1. 计算梯度重要性（对对抗类别的梯度）
+        2. 计算频域幅度（高通滤波排序）
+        3. 联合排序
+        4. 二分搜索找到最大可消除像素数
 
         Args:
-            adversarial_sample: 对抗样本 [H, W, 3]
-            original_image: 原图 [H, W, 3]
-            adversarial_class: 对抗样本的错误类别
+            adversarial_sample: 对抗样本 [H, W, 3] 像素值 [0, 255]
+            original_image: 原始图像 [H, W, 3] 像素值 [0, 255]
+            adversarial_class: 对抗样本的预测类别
             model: 神经网络模型
             predict_func: 预测函数
-            original_class: 原图真实类别
-            object_mask: 前景/背景分割掩码 [H, W] (可选)
+            original_class: 原始图像的类别
+            object_mask: 前景掩码
 
         Returns:
-            消融后的对抗样本和统计数据
+            (优化后的图像, 统计信息)
         """
-        print("  [1/4] 计算梯度重要性...")
+        print("  [1/4] 初始化...")
+        height, width, channels = adversarial_sample.shape
+        total_pixels = height * width * channels
+
+        # 转换格式：[H, W, 3] -> [3, H, W]
+        adv_channels = np.transpose(adversarial_sample.astype(np.float64), (2, 0, 1))
+        orig_channels = np.transpose(original_image.astype(np.float64), (2, 0, 1))
+
+        # 计算梯度重要性（对对抗类别的梯度）
+        print("  [2/4] 计算梯度重要性...")
         gradient_importance = self.compute_gradient_importance(
             torch.from_numpy(adversarial_sample / 255.0).permute(2, 0, 1),
             model, adversarial_class
         )
+        # 转换为 [3, H, W]
+        gradient_importance = np.transpose(gradient_importance, (1, 2, 0))
+        print(f"    梯度重要性形状: {gradient_importance.shape}")
 
-        print("  [2/4] 计算频域幅度...")
-        frequency_importance = np.zeros((3, 224, 224))
+        # 计算频域幅度 - 基于对抗样本图像
+        print("  [3/4] 计算频域幅度...")
+        frequency_importance = np.zeros((height, width, channels))
         for c in range(3):
-            frequency_importance[c] = self.high_pass_filter(adversarial_sample[:, :, c])
+            frequency_importance[:, :, c] = self.high_pass_filter(adversarial_sample[:, :, c])
 
-        print("  [3/4] 联合排序...")
+        # 联合排序
+        print("  [4/4] 联合排序与消融...")
         combined = self.combined_ranking(gradient_importance, frequency_importance)
+        print(f"    combined形状: {combined.shape}, total_pixels={total_pixels}")
 
-        # 应用前景掩码（如果提供）
+        # 应用前景掩码 - 背景像素增加惩罚值，使其更容易被消除
         if object_mask is not None:
-            print("  [3.5/4] 应用前景掩码...")
-            for c in range(3):
-                for i in range(224):
-                    for j in range(224):
-                        if object_mask[i, j] == 1:
-                            combined[c, i, j] += 500000
+            # 背景区域（mask=0）增加惩罚，优先级降低
+            combined = combined + (1 - object_mask) * 1000
 
-        print("  [4/4] 二分搜索最小有效像素...")
-        result, stats = self.binary_search_ablation(
-            adversarial_sample, original_image,
-            predict_func, original_class,
-            combined
-        )
+        # GMA核心：消除低重要性像素
+        # 展平并排序（值越小优先级越低，越先被消除）
+        flattened = combined.flatten()
+        sorted_indices = np.argsort(flattened)
 
-        return result, stats
+        # 预计算消除顺序（低优先级在前）
+        remove_order = []
+        for idx in sorted_indices:
+            c = idx // (width * height)
+            r = idx % (width * height)
+            h = r // width
+            w = r % width
+            remove_order.append((c, h, w))
+
+        # 二分搜索最大可消除像素数
+        # 关键：检查是否恢复到原始类别（而不是是否等于对抗类别）
+        left = 0
+        right = len(remove_order)
+        max_removed = 0
+        best_result = None
+
+        print(f"    二分搜索最优消除量 (范围 0-{right})...")
+
+        # 使用迭代版本而不是条件循环，与原代码一致
+        iterative_num = 1
+        flag = 1  # 标记上一步是否成功
+
+        while right - left != 1:
+            mid = (left + right) // 2
+            pixels_to_remove = int(mid)
+
+            # 创建测试图像：消除mid个低优先级像素
+            test_channels = adv_channels.copy()
+            for i in range(pixels_to_remove):
+                c, h, w = remove_order[i]
+                test_channels[c, h, w] = orig_channels[c, h, w]
+
+            # 转换为 [H, W, 3] 进行预测
+            test_img = np.transpose(test_channels, (1, 2, 0)).astype(np.uint8)
+            pred_class = predict_func(test_img)
+
+            print(f"    迭代 {iterative_num}: 测试消除 {pixels_to_remove} 像素, "
+                  f"预测类别={pred_class}, 原类别={original_class}, "
+                  f"flag={'成功' if pred_class != original_class else '失败'}")
+
+            if pred_class == original_class:
+                # 恢复到原始类别，记录并向左搜索
+                flag = 0
+                right = mid
+            else:
+                # 仍为对抗类别，可以继续消除更多像素
+                flag = 1
+                max_removed = pixels_to_remove
+                best_result = test_channels.copy()
+                left = mid
+
+            iterative_num += 1
+
+        # 使用 last_matrix（flag=1时的矩阵，即最后一个仍保持攻击成功的矩阵）
+        if best_result is None:
+            # 如果没有找到有效的消除量，保持原始对抗样本
+            result_channels = adv_channels.copy()
+        else:
+            result_channels = best_result
+
+        # 转换为最终格式 [H, W, 3]
+        final_result = np.transpose(result_channels, (1, 2, 0)).astype(np.uint8)
+
+        stats = {
+            'iterations': iterative_num,
+            'min_pixels': max_removed,
+            'ssim': 0,
+            'attack_success': max_removed > 0
+        }
+
+        # 验证结果
+        verify_class = predict_func(final_result)
+        print(f"  ✓ 消融完成:")
+        print(f"    消除像素数: {max_removed}/{total_pixels} ({100*max_removed/total_pixels:.1f}%)")
+        print(f"    验证类别: {verify_class}, 原始类别: {original_class}")
+        print(f"    攻击{'仍有效' if verify_class != original_class else '已失效'}")
+
+        return final_result, stats
 
 
 def compute_metrics(original: np.ndarray, adversarial: np.ndarray,

@@ -12,21 +12,22 @@ def calculate_ssim(img1: np.ndarray, img2: np.ndarray) -> float:
 
 
 def count_perturbed_pixels(original: np.ndarray, modified: np.ndarray,
-                          threshold: int = 1) -> int:
+                          threshold: int = 0) -> int:
     """
-    统计被修改的像素数量
+    统计被修改的像素数量（任一通道有差异即算修改）
 
     Args:
         original: 原图
         modified: 修改后的图像
-        threshold: 判定为修改的阈值
+        threshold: 判定为修改的阈值（0表示任何变化都计入）
 
     Returns:
         修改像素数
     """
     diff = np.abs(original.astype(float) - modified.astype(float))
-    count = np.sum(diff > threshold)
-    return count // 3  # 除以通道数
+    # 任一通道有差异就算作修改
+    pixel_changed = np.any(diff > threshold, axis=2)
+    return np.sum(pixel_changed)
 
 
 def compute_all_metrics(original: np.ndarray,

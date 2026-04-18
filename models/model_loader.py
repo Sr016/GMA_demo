@@ -27,14 +27,23 @@ def load_model(model_name: str = 'alexnet',
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if model_name == 'alexnet':
-        model = models.alexnet(weights=None)
-        model.classifier[6] = nn.Linear(4096, num_classes)
+        weights = models.AlexNet_Weights.DEFAULT if not weights_path else None
+        model = models.alexnet(weights=weights)
+        if weights_path:
+            model = models.alexnet(weights=None)
+            model.classifier[6] = nn.Linear(4096, num_classes)
     elif model_name == 'vgg16':
-        model = models.vgg16(weights=None)
-        model.classifier[6] = nn.Linear(4096, num_classes)
+        weights = models.VGG16_Weights.DEFAULT if not weights_path else None
+        model = models.vgg16(weights=weights)
+        if weights_path:
+            model = models.vgg16(weights=None)
+            model.classifier[6] = nn.Linear(4096, num_classes)
     elif model_name == 'resnet50':
-        model = models.resnet50(weights=None)
-        model.fc = nn.Linear(2048, num_classes)
+        weights = models.ResNet50_Weights.DEFAULT if not weights_path else None
+        model = models.resnet50(weights=weights)
+        if weights_path:
+            model = models.resnet50(weights=None)
+            model.fc = nn.Linear(2048, num_classes)
     else:
         raise ValueError(f"Unsupported model: {model_name}")
 
