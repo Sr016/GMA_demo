@@ -10,13 +10,20 @@
 ### 环境配置
 
 ```bash
-cd /Users/sr/Documents/Doc/Work/计设/GMA
+# 克隆仓库
+git clone https://github.com/Sr016/GMA_demo.git
+cd GMA_demo
+
+# 创建并激活环境
 conda create -n gma python=3.9 -y
 conda activate gma
-cd GMA_demo
+
+# 安装依赖
 pip install -r requirements.txt
+
+# 生成测试图像并运行
 python create_sample_images.py
-python demo.py --image samples/1.png --show
+python demo.py --image samples/1.png
 ```
 
 ### 运行Demo
