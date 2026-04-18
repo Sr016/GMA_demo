@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Results (can be regenerated)
+results/*.jpg
+results/*.png
+results/*.json
+
+# Test images
+samples/*.jpg
+samples/*.png
+!samples/README.md
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Credentials
+*.env
+*.pem
+*.key
