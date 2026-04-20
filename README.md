@@ -48,7 +48,7 @@ python demo.py --image samples/1.png --attacks pgd
 | `--image` | **必填** | 输入图像路径 |
 | `--model` | alexnet | 模型 (alexnet/vgg16/resnet50) |
 | `--attacks` | pgd mifgsm cw | 攻击方法列表 (pgd/mifgsm/cw) |
-| `--eps` | 0.1401 | 扰动大小 (8/255*(2.4285+2.0357)) |
+| `--eps` | 0.0314 | 扰动大小 (论文默认 ε=8/255≈0.0314) |
 | `--steps` | 200 | 迭代步数 |
 | `--slope` | 0.03 | GMA斜率参数 |
 | `--show` | False | 显示可视化窗口 |

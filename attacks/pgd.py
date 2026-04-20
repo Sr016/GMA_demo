@@ -1,7 +1,11 @@
 """
 PGD (Projected Gradient Descent) 攻击实现
-参考 source code/PGD/Li/untarget attack/PGD.py
-包含与原代码一致的 con_transform 函数
+标准 FGSM/PGD（参考 Goodfellow et al. 2014, Madry et al. 2017）
+
+核心设计：全程在像素空间 [0,1] 操作
+- 扰动和裁剪都在像素空间执行，避免归一化空间非线性截断
+- 仅在模型前向传播时转换为归一化空间
+- eps/alpha 单位为像素（默认 eps=8 pixels）
 """
 
 import torch
@@ -9,146 +13,79 @@ import torch.nn as nn
 import numpy as np
 
 
-def con_transform(actual_image_transform_matrix, adversarial_sample_transform_matrix, actual_image_matrix):
-    """
-    将归一化空间的对抗样本转换回像素空间
-    
-    Args:
-        actual_image_transform_matrix: 原始图像的归一化矩阵 [3, H, W]
-        adversarial_sample_transform_matrix: 归一化空间的对抗样本 [3, H, W] (可以是 torch tensor 或 numpy)
-        actual_image_matrix: 原始图像像素矩阵 [3, H, W]
-    
-    Returns:
-        像素空间的对抗样本 [3, H, W]
-    """
-    adv_image = actual_image_matrix.copy()
-    
-    # 确保是 numpy 数组
-    if hasattr(adversarial_sample_transform_matrix, 'cpu'):
-        adversarial_sample_transform_matrix = adversarial_sample_transform_matrix.cpu().numpy()
-    
-    factors = np.array([[0.229, 0.485], [0.224, 0.456], [0.225, 0.406]])
-    scales = np.array([255, 255, 255])
-    
-    for c in range(3):
-        actual_transform = actual_image_transform_matrix[c]
-        adversarial_transform = adversarial_sample_transform_matrix[c]
-        actual_image = actual_image_matrix[c]
-        mask_greater = adversarial_transform > actual_transform
-        mask_less = adversarial_transform < actual_transform
-        mask_equal = adversarial_transform == actual_transform
-        adv_image[c] = np.where(mask_greater,
-                                np.ceil((adversarial_transform * factors[c][0] + factors[c][1]) * scales[c]),
-                                np.where(mask_less,
-                                         np.floor((adversarial_transform * factors[c][0] + factors[c][1]) * scales[c]),
-                                         np.where(mask_equal, actual_image, adv_image[c])))
-    adv_image = np.clip(adv_image, 0, 255)
-    return adv_image
-
-
-def predict_from_rgb_matrices(r_matrix, g_matrix, b_matrix, model):
-    """
-    从 RGB 矩阵直接预测类别
-    
-    Args:
-        r_matrix, g_matrix, b_matrix: RGB通道矩阵 [H, W]
-        model: 分类模型
-    
-    Returns:
-        (预测类别, 类别得分)
-    """
-    img_array = np.stack([r_matrix, g_matrix, b_matrix], axis=-1).astype(np.uint8)
-    from PIL import Image
-    img = Image.fromarray(img_array)
-    
-    from torchvision import transforms
-    data_transform = transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
-    ])
-    
-    img_tensor = data_transform(img).unsqueeze(0).to(next(model.parameters()).device)
-    
-    with torch.no_grad():
-        output = model(img_tensor)
-        probs = torch.softmax(output, dim=1)
-        pred_class = torch.argmax(probs, dim=1).item()
-    
-    return pred_class, output[0, pred_class].item()
-
-
 def pgd_attack(model: nn.Module,
-               image: torch.Tensor,
-               label: int,
-               original_image: np.ndarray = None,
-               eps: float = 8/255 * (2.4285 + 2.0357),
-               alpha: float = 0.001,
-               steps: int = 1000,
-               targeted: bool = False,
-               random_init: bool = True,
-               seed: int = 42,
-               check_attack_every_n_steps: int = 50) -> torch.Tensor:
+              image: torch.Tensor,
+              label: int,
+              original_image: np.ndarray = None,
+              eps: float = 8,
+              alpha: float = 2,
+              steps: int = 1000,
+              targeted: bool = False,
+              random_init: bool = True,
+              seed: int = 42,
+              check_attack_every_n_steps: int = 50) -> torch.Tensor:
     """
-    PGD攻击实现 - 与原论文代码逻辑一致
-    
+    PGD攻击
+
+    关键设计：在像素空间 [0,1] 执行所有扰动和裁剪，仅前向传播时转换为归一化空间。
+    这确保对抗样本与原始图像在像素级别完全一致（扰动 ≤ eps pixels），
+    避免归一化空间的非线性截断导致的视觉失真。
+
     Args:
         model: 目标模型
-        image: 输入图像 [C, H, W]，归一化到 [0, 1]
+        image: 归一化后的图像张量 [C, H, W]（来自 preprocess_image）
         label: 真实标签（非目标）或目标标签（目标攻击）
-        original_image: 原始图像像素矩阵 [3, H, W]，用于 con_transform
-        eps: 最大扰动范围（归一化空间）
-        alpha: 每步步长
+        original_image: 原始图像像素矩阵（仅保留兼容性）
+        eps: 最大扰动范围（像素空间，默认 8 pixels）
+        alpha: 每步步长（像素空间，默认 2 pixels）
         steps: 迭代步数
         targeted: 是否为定向攻击
         random_init: 是否使用随机初始化
         seed: 随机种子
         check_attack_every_n_steps: 每隔多少步检查攻击是否成功
-    
+
     Returns:
-        对抗样本 [C, H, W] 归一化张量
+        对抗样本 [C, H, W] 归一化张量（与 preprocess_image 输出格式一致）
     """
     model.eval()
     device = next(model.parameters()).device
 
+    # ImageNet 标准化参数
+    mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1).to(device)
+    std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1).to(device)
+
+    # img_tensor 来自 preprocess_image：
+    # img_tensor = (pixel/255 - mean) / std
+    # 逆归一化到像素空间 [0,1]：
+    # pixel/255 = img_tensor * std + mean
+    image_pixel = image.to(device) * std + mean  # [C,H,W], [0,1]
+
+    eps_norm = eps / 255.0
+    alpha_norm = alpha / 255.0
+
+    print(f"  [DEBUG] PGD eps={eps:.0f} pixels ({eps_norm:.4f} norm), alpha={alpha:.0f} pixels ({alpha_norm:.4f} norm)")
+
+    # 在像素空间初始化扰动
     if random_init:
         torch.manual_seed(seed)
         np.random.seed(seed)
-
-    # 克隆原始图像
-    adv = image.clone().detach().to(device)
-
-    # 计算原始图像的归一化矩阵
-    if original_image is not None:
-        actual_image_transform_matrix = np.zeros((3, 224, 224), dtype=np.float64)
-        actual_image_transform_matrix[0] = ((original_image[0] / 255) - 0.485) / 0.229
-        actual_image_transform_matrix[1] = ((original_image[1] / 255) - 0.456) / 0.224
-        actual_image_transform_matrix[2] = ((original_image[2] / 255) - 0.406) / 0.225
+        delta_pixel = torch.empty_like(image_pixel).uniform_(-eps_norm, eps_norm)
+        delta_pixel = torch.clamp(delta_pixel, -eps_norm, eps_norm).detach()
     else:
-        # 如果没有提供原始图像像素矩阵，从输入张量估算
-        img_np = (image.cpu().numpy() * np.array([0.229, 0.224, 0.225])[:, None, None] + 
-                  np.array([0.485, 0.456, 0.406])[:, None, None]) * 255
-        original_image = np.zeros((3, 224, 224), dtype=np.float64)
-        for c in range(3):
-            original_image[c] = img_np[c]
-        
-        actual_image_transform_matrix = np.zeros((3, 224, 224), dtype=np.float64)
-        actual_image_transform_matrix[0] = ((original_image[0] / 255) - 0.485) / 0.229
-        actual_image_transform_matrix[1] = ((original_image[1] / 255) - 0.456) / 0.224
-        actual_image_transform_matrix[2] = ((original_image[2] / 255) - 0.406) / 0.225
-
-    # 随机初始化
-    if random_init:
-        adv = adv + torch.empty_like(adv).uniform_(-eps, eps)
-        adv = torch.clamp(adv, min=0, max=1)
+        delta_pixel = torch.zeros_like(image_pixel).detach()
 
     original_label = label
+    label_t = torch.tensor([label], device=device)
 
     for step in range(steps):
-        adv.requires_grad_(True)
+        # 从 detached 像素扰动创建临时叶子节点
+        delta_for_grad = delta_pixel.clone().requires_grad_(True)
 
-        output = model(adv.unsqueeze(0))
-        loss = nn.functional.cross_entropy(output, torch.tensor([label]).to(device))
+        # 前向传播：像素空间 -> 归一化空间 -> 模型
+        adv_pixel = (image_pixel + delta_for_grad).clamp(0, 1)
+        adv_norm = (adv_pixel - mean) / std
+        output = model(adv_norm.unsqueeze(0))
+        loss = nn.functional.cross_entropy(output, label_t)
 
         if targeted:
             loss = -loss
@@ -156,96 +93,92 @@ def pgd_attack(model: nn.Module,
         model.zero_grad()
         loss.backward()
 
-        grad_sign = adv.grad.data.sign()
-
+        # delta_for_grad.grad = d(loss)/d(pixel_delta) = d(loss)/d(norm) / std
+        # 在像素空间取 sign：sign(grad) / std 等价于在归一化空间取 sign 后缩放
         with torch.no_grad():
-            adv = adv + alpha * grad_sign
-            delta = torch.clamp(adv - image, -eps, eps)
-            adv = torch.clamp(image + delta, 0, 1)
+            # FGSM 更新（像素空间步长）
+            delta_pixel = (delta_pixel + alpha_norm * (delta_for_grad.grad / std).sign()).clamp(-eps_norm, eps_norm).detach()
 
         if (step + 1) % 100 == 0:
             print(f"  PGD step {step+1}/{steps}, loss: {loss.item():.4f}")
 
-        # 每隔一定步数检查攻击是否成功
+        # 检查攻击是否成功
         if (step + 1) % check_attack_every_n_steps == 0:
-            # 转换到像素空间进行预测
-            adv_np = adv.cpu().numpy()
-            adv_image = con_transform(actual_image_transform_matrix, adv_np, original_image)
-            pred_class, _ = predict_from_rgb_matrices(adv_image[0], adv_image[1], adv_image[2], model)
-            
+            adv_final_pixel = (image_pixel + delta_pixel).clamp(0, 1)
+            adv_final_norm = (adv_final_pixel - mean) / std
+            pred_class, _ = _predict_from_tensor(adv_final_norm.detach(), model)
             if targeted:
                 if pred_class == label:
-                    print(f"  ✓ 第 {step+1} 步：定向攻击成功!")
-                    return torch.from_numpy(adv_image / 255.0).float()
+                    print(f"  ✓ 第 {step+1} 步：定向攻击成功! ({original_label} -> {pred_class})")
+                    return adv_final_pixel.detach()
             else:
                 if pred_class != original_label:
                     print(f"  ✓ 第 {step+1} 步：非定向攻击成功! ({original_label} -> {pred_class})")
-                    return torch.from_numpy(adv_image / 255.0).float()
+                    return adv_final_pixel.detach()
 
     # 最终检查
-    adv_np = adv.cpu().numpy()
-    adv_image = con_transform(actual_image_transform_matrix, adv_np, original_image)
-    pred_class, _ = predict_from_rgb_matrices(adv_image[0], adv_image[1], adv_image[2], model)
-    
+    adv_final_pixel = (image_pixel + delta_pixel).clamp(0, 1)
+    adv_final_norm = (adv_final_pixel - mean) / std
+    pred_class, _ = _predict_from_tensor(adv_final_norm.detach(), model)
     if targeted:
         attack_success = (pred_class == label)
     else:
         attack_success = (pred_class != original_label)
-    
+
     if attack_success:
         print(f"  ✓ 攻击成功: {original_label} -> {pred_class}")
     else:
         print(f"  ✗ 攻击失败，仍为类别 {pred_class}")
 
-    # con_transform 返回 [3, H, W] 格式，直接转换为张量返回
-    return torch.from_numpy(adv_image / 255.0).float()
+    # 返回像素空间 [0,1]，避免归一化空间被 display 截断
+    return adv_final_pixel.detach()
+
+
+def _predict_from_tensor(img_tensor: torch.Tensor, model: nn.Module):
+    """从归一化张量预测类别"""
+    with torch.no_grad():
+        output = model(img_tensor.unsqueeze(0))
+        probs = torch.softmax(output, dim=1)
+        pred_class = torch.argmax(probs, dim=1).item()
+        confidence = probs[0, pred_class].item()
+    return pred_class, confidence
 
 
 def pgd_attack_batch(model: nn.Module,
                      images: torch.Tensor,
                      labels: torch.Tensor,
                      original_images: np.ndarray = None,
-                     eps: float = 8/255 * (2.4285 + 2.0357),
-                     alpha: float = 0.001,
+                     eps: float = 8,
+                     alpha: float = 2,
                      steps: int = 1000,
                      check_attack_every_n_steps: int = 50) -> torch.Tensor:
-    """
-    批量PGD攻击
-    
-    Args:
-        model: 目标模型
-        images: 输入图像 [B, C, H, W]
-        labels: 真实标签
-        original_images: 原始图像像素矩阵列表
-        eps: 最大扰动范围
-        alpha: 每步步长
-        steps: 迭代步数
-        check_attack_every_n_steps: 每隔多少步检查攻击是否成功
-    
-    Returns:
-        对抗样本 [B, C, H, W]
-    """
+    """批量PGD攻击"""
     model.eval()
     device = next(model.parameters()).device
-    
-    batch_size = images.shape[0]
-    adv_images = images.clone().detach().to(device)
-    
+
+    mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(device)
+    std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(device)
+
+    images_pixel = images * std + mean
+    eps_norm = eps / 255.0
+    alpha_norm = alpha / 255.0
+    delta_pixel = torch.zeros_like(images_pixel).detach()
+
     for step in range(steps):
-        adv_images.requires_grad_(True)
-        outputs = model(adv_images)
+        delta_for_grad = delta_pixel.clone().requires_grad_(True)
+        adv_pixel = (images_pixel + delta_for_grad).clamp(0, 1)
+        adv_norm = (adv_pixel - mean) / std
+        outputs = model(adv_norm)
         loss = nn.functional.cross_entropy(outputs, labels.to(device))
 
         model.zero_grad()
         loss.backward()
 
-        grad_sign = adv_images.grad.data.sign()
         with torch.no_grad():
-            adv_images = adv_images + alpha * grad_sign
-            delta = torch.clamp(adv_images - images.to(device), -eps, eps)
-            adv_images = torch.clamp(images.to(device) + delta, 0, 1)
+            delta_pixel = (delta_pixel + alpha_norm * (delta_for_grad.grad / std).sign()).clamp(-eps_norm, eps_norm).detach()
 
         if (step + 1) % 100 == 0:
             print(f"  PGD batch step {step+1}/{steps}, loss: {loss.item():.4f}")
-    
-    return adv_images.detach()
+
+    adv_final_pixel = (images_pixel + delta_pixel).clamp(0, 1)
+    return ((adv_final_pixel - mean) / std).detach()

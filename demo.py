@@ -39,10 +39,12 @@ def parse_args():
     parser.add_argument('--attacks', nargs='+', default=['pgd', 'mifgsm', 'cw'],
                        choices=['pgd', 'mifgsm', 'cw'],
                        help='攻击方法列表')
-    parser.add_argument('--eps', type=float, default=8/255 * (2.4285 + 2.0357),
-                       help='最大扰动范围 (默认按原论文)')
-    parser.add_argument('--steps', type=int, default=200,
-                       help='攻击迭代步数 (默认 200)')
+    parser.add_argument('--eps', type=float, default=8,
+                       help='最大扰动范围（像素空间，默认 8 pixels）')
+    parser.add_argument('--steps', type=int, default=1000,
+                       help='攻击迭代步数 (默认 1000)')
+    parser.add_argument('--alpha', type=float, default=2,
+                       help='PGD/MI-FGSM每步步长（像素空间，默认 2 pixels）')
     parser.add_argument('--slope', type=float, default=0.03,
                        help='GMA斜率参数 (0~1)')
     parser.add_argument('--output', type=str, default='results',
@@ -53,12 +55,12 @@ def parse_args():
 
 
 def tensor_to_np(tensor):
-    """将张量转换为numpy数组 [H, W, 3] uint8"""
-    if tensor.ndim == 3 and tensor.shape[0] == 3:
-        return (tensor.cpu().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
-    elif tensor.ndim == 3 and tensor.shape[2] == 3:
-        return (tensor.cpu().numpy() * 255).astype(np.uint8)
-    return (tensor.cpu().numpy().reshape(224, 224, 3) * 255).astype(np.uint8)
+    """将张量 [0,1] 像素空间 或 归一化空间 转换为 numpy 数组 [H, W, 3] uint8"""
+    arr = tensor.cpu().numpy()
+    if arr.ndim == 3 and arr.shape[0] == 3:
+        arr = arr.transpose(1, 2, 0)
+    arr = np.clip(arr, 0, 1)
+    return (arr * 255).astype(np.uint8)
 
 
 def main():
@@ -103,6 +105,7 @@ def main():
 
     # 4. 生成所有攻击方式的对抗样本
     print(f"\n[4/5] 生成对抗样本 ({', '.join(args.attacks)})...")
+    print(f"  [DEBUG] args.eps = {args.eps}, 8/255 = {8/255}")
 
     attack_results = OrderedDict()
     from attacks.pgd import pgd_attack
@@ -117,7 +120,7 @@ def main():
             adv_tensor = pgd_attack(
                 model=model, image=img_tensor, label=orig_class,
                 original_image=original_image_matrix,
-                eps=args.eps, alpha=0.001, steps=args.steps,
+                eps=args.eps, alpha=args.alpha, steps=args.steps,
                 targeted=False, random_init=True, seed=42,
                 check_attack_every_n_steps=50
             )
@@ -125,7 +128,7 @@ def main():
             adv_tensor = mifgsm_attack(
                 model=model, image=img_tensor, label=orig_class,
                 original_image=original_image_matrix,
-                eps=args.eps, alpha=0.001, steps=args.steps,
+                eps=args.eps, alpha=args.alpha, steps=args.steps,
                 decay=1.0, targeted=False, check_attack_every_n_steps=50
             )
         elif attack_name == 'cw':
@@ -135,8 +138,15 @@ def main():
             )
 
         adv_time = time.time() - start_time
+
+        # 统一转换为像素空间 [0,1] 用于显示
         adv_np = tensor_to_np(adv_tensor)
-        adv_class, adv_conf = predict(model, adv_tensor)
+
+        # 预测：像素空间 -> 归一化空间
+        mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+        adv_for_predict = (adv_tensor - mean) / std
+        adv_class, adv_conf = predict(model, adv_for_predict)
 
         print(f"    攻击成功: {orig_class} -> {adv_class} (置信度: {adv_conf:.4f})")
         print(f"    耗时: {adv_time:.2f}s")

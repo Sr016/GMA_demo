@@ -25,10 +25,6 @@ results/*.jpg
 results/*.png
 results/*.json
 
-# Test images
-samples/*.jpg
-samples/*.png
-!samples/README.md
 
 # Jupyter
 .ipynb_checkpoints/

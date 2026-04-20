@@ -1,6 +1,8 @@
 """
 C&W (Carlini & Wagner) 攻击实现
-参考 source code/C&W/untarget attack/CW.py
+标准 C&W L2 攻击（参考 Carlini & Wagner 2016）
+
+输入输出均为像素空间张量 [0,1]（与 PGD/MI-FGSM 一致）
 """
 
 import torch
@@ -16,11 +18,11 @@ def cw_attack(model: nn.Module,
               learning_rate: float = 0.01,
               targeted: bool = False) -> torch.Tensor:
     """
-    C&W攻击简化实现
+    C&W L2 攻击
 
     Args:
         model: 目标模型
-        image: 输入图像 [C, H, W]
+        image: 归一化后的图像张量 [C, H, W]（来自 preprocess_image）
         label: 真实/目标标签
         c: 置信度参数
         iterations: 迭代次数
@@ -28,51 +30,84 @@ def cw_attack(model: nn.Module,
         targeted: 是否为定向攻击
 
     Returns:
-        对抗样本
+        对抗样本 [C, H, W] 像素空间张量 [0,1]
     """
     model.eval()
+    device = next(model.parameters()).device
 
-    # 初始化扰动变量
-    w = torch.zeros_like(image, requires_grad=True)
+    mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1).to(device)
+    std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1).to(device)
+
+    # 转换到像素空间 [0, 1]
+    image_pixel = image.to(device) * std + mean
+
+    # reparameterization: x = 0.5*(tanh(w) + 1) ∈ [0, 1]
+    w0 = torch.atanh((image_pixel * 2 - 1).clamp(-0.999, 0.999))
+    w = w0.clone().detach().requires_grad_(True)
     optimizer = torch.optim.Adam([w], lr=learning_rate)
 
-    # 图像边界
-    box_min = (0 - image) / 1.0
-    box_max = (1 - image) / 1.0
+    original_label = label
+    label_t = torch.tensor([label], device=device)
+    kappa = 0  # 置信度裕度
 
     for i in range(iterations):
         optimizer.zero_grad()
 
-        # 约束扰动
-        w_np = w.detach().cpu().numpy()
-        w_np = np.clip(w_np, box_min.cpu().numpy(), box_max.cpu().numpy())
-        w.data = torch.from_numpy(w_np).to(w.device)
+        # pixel space [0, 1]
+        adv_pixel = 0.5 * (torch.tanh(w) + 1)
 
-        # 计算扰动图像
-        perturbed = image + w
+        # 归一化后送入模型
+        adv_norm = (adv_pixel - mean) / std
+        output = model(adv_norm.unsqueeze(0))  # logits [1, 1000]
 
-        # tanh变换
-        perturbed = torch.tanh(perturbed)
+        # C&W 损失函数
+        # 非定向：压低原始类 logit -> relu(Z[orig] - max_{j≠orig} Z[j] + κ)
+        #   loss1 > 0 时原始类仍是第一，需要优化
+        #   loss1 = 0 时攻击成功（其他类 > 原始类）
+        # 定向：提升目标类 logit -> relu(max_{j≠target} Z[j] - Z[target] + κ)
+        real = output[0, original_label]
+        other = output[0].clone()
+        other[original_label] = float('-inf')
+        other_max = other.max()
 
-        # 计算损失
-        output = model(perturbed.unsqueeze(0))
-        target_prob = torch.softmax(output, dim=1)[0, label]
-
-        # L2损失
-        l2_loss = torch.norm(w) ** 2
-
-        # 置信度损失
         if targeted:
-            loss1 = torch.max(torch.tensor(0.0), target_prob - 0.5)
+            # 定向：增大目标类 logit（使目标类成为最高）
+            # f = max_{j≠target} Z[j] - Z[target]，f < 0 表示目标类最强
+            f = other_max - real
+            loss1 = torch.relu(f + kappa)  # relu(other - real + κ)
         else:
-            loss1 = torch.max(torch.tensor(0.0), 0.5 - target_prob)
+            # 非定向：压低原始类 logit
+            # f = Z[orig] - max_{j≠orig} Z[j]，f < 0 表示其他类已超过原类
+            f = real - other_max
+            loss1 = torch.relu(f + kappa)  # relu(real - other + κ)
+
+        # L2 距离（像素空间）
+        l2_loss = torch.sum((adv_pixel - image_pixel) ** 2)
 
         total_loss = l2_loss + c * loss1
-
         total_loss.backward()
         optimizer.step()
 
         if (i + 1) % 20 == 0:
             print(f"  C&W iter {i+1}/{iterations}, loss: {total_loss.item():.4f}")
 
-    return torch.tanh(image + w).detach()
+    # 最终结果
+    with torch.no_grad():
+        adv_pixel = 0.5 * (torch.tanh(w) + 1)
+        adv_norm = (adv_pixel - mean) / std
+        output = model(adv_norm.unsqueeze(0))
+        probs = torch.softmax(output, dim=1)
+        pred_class = torch.argmax(probs, dim=1).item()
+        confidence = probs[0, pred_class].item()
+
+    if targeted:
+        attack_success = (pred_class == label)
+    else:
+        attack_success = (pred_class != original_label)
+
+    if attack_success:
+        print(f"    攻击成功: {original_label} -> {pred_class} (置信度: {confidence:.4f})")
+    else:
+        print(f"    攻击失败，仍为类别 {pred_class} (置信度: {confidence:.4f})")
+
+    return adv_pixel.detach()
